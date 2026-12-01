@@ -843,3 +843,54 @@ class Trader:
   await assert.rejects(svc.productPrices(9, 'STABLE'), /No data for day 9/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('dated products trade only from their first day through their expiry day', async () => {
+  const products = [
+    ...small.products,
+    { symbol: 'ASCEND_F5', limit: 10, underlying: 'ASCEND', kind: 'future', expiryDay: 5, firstDay: 2 },
+    { symbol: 'ASCEND_F8', limit: 10, underlying: 'ASCEND', kind: 'future', expiryDay: 8, firstDay: 5 },
+  ];
+  const listed = async (day) => {
+    let keys;
+    await simulateDay({ config: { ...small, products, ticks: 2 }, day, seed: 1, agents: [{ name: 'p', run: async (state) => ((keys = Object.keys(state.listings)), {}) }] });
+    return keys.filter((s) => s.startsWith('ASCEND_F'));
+  };
+  assert.deepEqual(await listed(1), []);
+  assert.deepEqual(await listed(2), ['ASCEND_F5']);
+  assert.deepEqual(await listed(5), ['ASCEND_F5', 'ASCEND_F8'], 'listed through its expiry day');
+  assert.deepEqual(await listed(6), ['ASCEND_F8']);
+  assert.deepEqual(await listed(9), []);
+});
+
+test('fees: the balance and trading cash earn the rate, futures need no cash, long positions pay storage', async () => {
+  const ticks = 101;
+  const rate = 0.365; // a year's rate: 0.1% a day, so 1e-5 a tick at 100 ticks a day
+  const config = {
+    ...small,
+    ticks,
+    products: [{ symbol: 'SPOT', limit: 10 }, { symbol: 'SPOT_F9', limit: 10, underlying: 'SPOT', kind: 'future', expiryDay: 9 }],
+    model: {
+      create: () => ({
+        step: () => ({ SPOT: 100, SPOT_F9: 100 }),
+        fees: () => ({ rate, storage: { SPOT: 0.01 } }),
+      }),
+    },
+    bots: [{ name: 'Seller', quote: () => [{ symbol: 'SPOT', price: 100, quantity: -10 }, { symbol: 'SPOT_F9', price: 100, quantity: -10 }, { symbol: 'SPOT_F9', price: 99, quantity: 10 }] }],
+  };
+  // buys 2 SPOT and 3 SPOT_F9 at tick 0, holds them
+  const agent = { name: 'p', run: async (state) => ({ orders: state.timestamp === 0 ? [{ symbol: 'SPOT', price: 100, quantity: 2 }, { symbol: 'SPOT_F9', price: 100, quantity: 3 }] : [] }) };
+  const res = await simulateDay({ config, day: 1, seed: 3, agents: [agent], balances: { p: 50000 } });
+  const r = res.results.p;
+  const perTick = rate / (365 * ticks);
+  const accruals = ticks - 1; // between ticks, none after the close
+  assert.equal(r.interest.balance, 50000);
+  assert.ok(Math.abs(r.interest.onBalance - 50000 * perTick * accruals) < 0.01);
+  assert.ok(Math.abs(r.interest.onTrading - -200 * perTick * accruals) < 0.01, 'only the spot purchase used cash');
+  assert.ok(Math.abs(r.storage - 0.01 * 2 * accruals) < 0.01);
+  assert.ok(Math.abs(r.byProduct.SPOT.storage - 0.01 * 2 * accruals) < 0.01);
+  const sum = Object.values(r.byProduct).reduce((s, x) => s + x.pnl, 0) + r.interest.onBalance + r.interest.onTrading;
+  assert.ok(Math.abs(r.pnl - sum) < 0.02, 'the total includes interest; storage is in the product P&L');
+  // without fees in the design: no fee lines at all
+  const plain = await simulateDay({ config: small, day: 1, seed: 3, agents: [{ name: 'q', run: async () => ({}) }], balances: { q: 50000 } });
+  assert.equal(plain.results.q.interest, undefined);
+});

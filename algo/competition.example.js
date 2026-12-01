@@ -4,14 +4,19 @@
  * Everything here is a PLACEHOLDER to be replaced with the real design. The simulator only relies on
  * the shape:
  *
- *   products: [{ symbol, limit, underlying?, kind?, strike?, expiryDay? }]
+ *   products: [{ symbol, limit, underlying?, kind?, strike?, expiryDay?, firstDay? }]
  *     limit = max absolute position; a contract's terms (optional) reach players in state.listings and on the page,
- *     and no other product field is ever sent to players
+ *     and no other product field is ever sent to players. A product with firstDay / expiryDay trades only from its
+ *     first day through its expiry day (products: the ones trading that day). kind 'future' needs no cash: nothing
+ *     changes hands until it is marked, so it earns no interest
  *   ticks, tickStep                              ticks per day; timestamps go 0, tickStep, 2·tickStep, …
- *   model.create({ rng, day, ticks, products, carry })  → { step(t) → { [symbol]: fairValue }, mark?(), observations?(t, { playerOpen }), carry?() }
+ *   model.create({ rng, day, ticks, products, carry })  → { step(t) → { [symbol]: fairValue }, mark?(), observations?(t, { playerOpen }), fees?(t), carry?() }
  *     mark(): end-of-day marks for every symbol (default: the last step's fair values; a missing symbol counts as 0)
  *     observations(t, { playerOpen }): features published each tick; observations.csv takes its columns from tick 0's keys.
  *       playerOpen: { [symbol]: the algorithms' open positions by size (long or short), as of the tick's start }
+ *     fees(t) → { rate, storage: { [symbol]: per unit } } for the time until the next tick: cash (the player's balance
+ *       plus the day's trade cash outside futures) earns rate / (365 · ticks), and long positions pay storage per
+ *       unit; both are settled at the close and shown in the results
  *     carry: what the previous day's carry() returned (null on a round's first day), so days join up into one series
  *   bots: [{ name, quote?(ctx), take?(ctx) }]  (a take order may add match(restingOrder) → boolean; resting orders have .agent)
  *     quote(ctx) → orders resting in the book before algorithms act (market makers)

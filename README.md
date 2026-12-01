@@ -35,7 +35,8 @@ Players sign in with their exchange account and write a Python `Trader` with the
 What your code gets each tick, and the rules:
 
 - **`state.order_depths`:** the bots' quotes, several levels deep.
-- **`state.listings`:** each product's listing. A contract on an underlying also has its terms, `underlying`, `kind`, `strike` and `expiryDay` (`None` for other products). **How it works** on `/algo` has the round's own notes on its products.
+- **`state.listings`:** each product's listing. A contract on an underlying also has its terms, `underlying`, `kind` (`call`, `put` or `future`), `strike`, `expiryDay` and `firstDay` (`None` where they don't apply). A dated contract trades only from its first day through its expiry day. **How it works** on `/algo` has the round's own notes on its products.
+- **Interest and storage** (in a round that has them): money earns interest each tick, and long positions pay a storage cost. Both are settled at the close, included in your P&L, and shown in your backtest results. Futures need no cash, so they earn no interest.
 - **`state.position`:** your positions. **Position limits:** if your orders for a product could take you past its limit, *all* of them are rejected for that tick.
 - **`state.own_trades`:** your fills since last tick. The other side is named (another player's name, or a bot id); you are `SUBMISSION`.
 - **`state.market_trades`:** everyone else's trades. Anonymous.
@@ -99,11 +100,12 @@ The real design lives in `algo/secret/competition.js`. That folder is git-ignore
 
 A design file defines:
 
-- **products:** each with a position limit. A contract can also give its public terms, `underlying`, `kind`, `strike` and `expiryDay`. Players get those in `state.listings` and on the page. Any other field on a product is never sent to players.
+- **products:** each with a position limit. A contract can also give its public terms, `underlying`, `kind`, `strike`, `expiryDay` and `firstDay`. Players get those in `state.listings` and on the page. Any other field on a product is never sent to players. A product with `firstDay` / `expiryDay` trades only from its first day through its expiry day. A `kind: 'future'` needs no cash: nothing changes hands until it is marked.
 - **model:** `create({ rng, day, ticks, products, carry })` returns:
   - `step(t)`: fair values each tick, for every product.
   - `mark()` (optional): the end-of-day prices positions are marked at, for every product. A product missing from it is marked at 0.
   - `observations(t, { playerOpen })` (optional): the features published to players. `observations.csv` takes its columns from the first tick's keys, so publish every key from tick 0. `playerOpen` gives the algorithms' open positions per product (by size, long or short) at the start of the tick, for a design that publishes them; it is 0 at the start of every day, and on bots-only days.
+  - `fees(t)` (optional): `{ rate, storage }` for the time until the next tick. Cash earns `rate / (365 · ticks)` per tick: the player's balance (their leaderboard total so far) plus the day's trade cash in every product except futures. Long positions pay `storage[symbol]` per unit. Both are settled at the close and shown in the results.
   - `carry()` (optional): the state the next day continues from. The next day gets it back as `carry`.
 - **bots:** `quote()` for makers and `take()` for takers. A bot's `name` is the id players see when they trade with it. A taker's `book` is read-only, and each product's depth in it is built when the bot first reads it.
 - **settings:** ticks per day, the per-call time limit, and the sample `template`.

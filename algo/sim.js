@@ -17,25 +17,36 @@ import { take, auction, makeRng } from './matching.js';
  *      the market's other trades are anonymous.
  * End of day: positions are marked at the products' fair value.
  *
+ * Fees (a design with `world.fees(t)` only): between each tick and the next, cash earns (or pays) the design's short
+ * rate, and long positions pay the design's storage cost per unit. Cash is the player's balance (opts.balances) plus
+ * the day's trade cash in every product except futures (kind 'future': nothing changes hands until settlement). Both
+ * accrue after each tick's trades and are settled at the close.
+ *
  * @param {object} opts
  * @param {object} opts.config   competition config (products, ticks, model, bots) — see games/algo/config.js
- * @param {number} opts.day      day number (shows up in the data)
+ * @param {number} opts.day      day number (shows up in the data). A product with firstDay / expiryDay is listed only
+ *                               from its first day through its expiry day.
  * @param {number} opts.seed     seeds the price model, bots and tie-breaks; same seed + same orders = same day
  * @param {Array<{name: string, label?: string, run: (state) => Promise<{orders?, traderData?, logs?, error?}>}>} opts.agents
  *                               label: the name other players see as their counterparty (defaults to name)
  * @param {boolean} [opts.record] keep the full price/trade record (for data files)
  * @param {object} [opts.carry]  the state the previous day ended in, so this day continues the same series
  *                               (returned as `carry` at the end of each day, if the design supports it)
+ * @param {object} [opts.balances] agent name → money held going into the day (earns interest when the design has fees)
  */
-export async function simulateDay({ config, day, seed, agents = [], record = true, options = {}, carry = null, onProgress }) {
+export async function simulateDay({ config, day, seed, agents = [], record = true, options = {}, carry = null, balances = {}, onProgress }) {
   // separate random streams, so bots and prices replay identically whatever the algorithms do
   const botRng = makeRng(seed ^ 0x85ebca6b);
   const matchRng = makeRng(seed ^ 0xc2b2ae35);
-  const symbols = config.products.map((p) => p.symbol);
-  const limits = Object.fromEntries(config.products.map((p) => [p.symbol, p.limit]));
+  const products = listedOn(config.products, day);
+  const symbols = products.map((p) => p.symbol);
+  const limits = Object.fromEntries(products.map((p) => [p.symbol, p.limit]));
   const known = new Set(symbols);
-  const listings = listingsOf(config);
-  const world = config.model.create({ rng: makeRng(seed ^ 0x9e3779b9), day, ticks: config.ticks, products: config.products, options, carry });
+  const listings = listingsOf(config, products);
+  const funded = products.filter((p) => p.kind !== 'future').map((p) => p.symbol); // futures need no cash
+  const world = config.model.create({ rng: makeRng(seed ^ 0x9e3779b9), day, ticks: config.ticks, products, options, carry });
+  const fees = typeof world.fees === 'function';
+  const YEAR_TICKS = 365 * config.ticks;
 
   const accounts = new Map(); // owner -> { cash: {sym}, pos: {sym}, volume: {sym} }
   const account = (owner) => {
@@ -43,6 +54,8 @@ export async function simulateDay({ config, day, seed, agents = [], record = tru
     return accounts.get(owner);
   };
   for (const a of agents) account(a.name);
+  // the players' fees so far today: interest on the balance and on trade cash, storage per product
+  const accrued = new Map(agents.map((a) => [a.name, { balance: Number(balances[a.name]) || 0, onBalance: 0, onTrading: 0, storage: zero(symbols) }]));
   const agentNames = new Set(agents.map((a) => a.name));
   const labels = new Map(agents.map((a) => [a.name, a.label ?? a.name]));
   const labelOf = (owner) => labels.get(owner) ?? owner; // bots go by their id
@@ -67,7 +80,7 @@ export async function simulateDay({ config, day, seed, agents = [], record = tru
     // features published with this tick (weather and the like), shown to algorithms as plainValueObservations.
     // playerOpen: the algorithms' open positions per symbol (by size, long or short) as of the tick's start, for a
     // design that publishes them (e.g. in open interest). Every day starts flat, so it starts at 0 each day.
-    const playerOpen = Object.fromEntries(symbols.map((s) => [s, agents.reduce((n, a) => n + Math.abs(account(a.name).pos[s]), 0)]));
+    const playerOpen = agents.length ? Object.fromEntries(symbols.map((s) => [s, agents.reduce((n, a) => n + Math.abs(account(a.name).pos[s]), 0)])) : {};
     const observed = world.observations?.(t, { playerOpen }) ?? {};
     if (record && Object.keys(observed).length) observationRows.push({ day, timestamp, ...observed });
     // world: the price model (bots may read its state); shared: scratch space bots can use to coordinate within a tick
@@ -178,6 +191,21 @@ export async function simulateDay({ config, day, seed, agents = [], record = tru
       }
       if (record) tradeRows.push({ timestamp, buyer: tr.buyer, seller: tr.seller, symbol: tr.symbol, price: tr.price, quantity: tr.qty, botBuyer: !agentNames.has(tr.buyer), botSeller: !agentNames.has(tr.seller) });
     }
+
+    // 7. fees for the time until the next tick (none after the close)
+    if (fees && t < config.ticks - 1 && agents.length) {
+      const f = world.fees(t);
+      const k = (f?.rate ?? 0) / YEAR_TICKS;
+      for (const a of agents) {
+        const acc = account(a.name);
+        const x = accrued.get(a.name);
+        let cash = 0;
+        for (const s of funded) cash += acc.cash[s];
+        x.onBalance += k * x.balance;
+        x.onTrading += k * cash;
+        for (const s in f?.storage ?? {}) if (acc.pos[s] > 0) x.storage[s] += f.storage[s] * acc.pos[s];
+      }
+    }
     if (onProgress && t % 100 === 0) onProgress(t / config.ticks);
   }
 
@@ -187,17 +215,23 @@ export async function simulateDay({ config, day, seed, agents = [], record = tru
   for (const a of agents) {
     const acc = account(a.name);
     const st = agentState.get(a.name);
+    const x = accrued.get(a.name);
     const byProduct = {};
     let total = 0;
+    let storage = 0;
     for (const s of symbols) {
-      const pnl = acc.cash[s] + acc.pos[s] * (mark[s] ?? 0);
-      byProduct[s] = { pnl: round2(pnl), position: acc.pos[s], volume: acc.volume[s] };
+      // storage is part of the product's P&L (it's what holding it cost)
+      const pnl = acc.cash[s] + acc.pos[s] * (mark[s] ?? 0) - x.storage[s];
+      byProduct[s] = { pnl: round2(pnl), position: acc.pos[s], volume: acc.volume[s], ...(x.storage[s] ? { storage: round2(x.storage[s]) } : {}) };
       total += pnl;
+      storage += x.storage[s];
     }
+    total += x.onBalance + x.onTrading;
     const errors = [...st.errors.values()].map((e) => `[${e.timestamp}] ${e.msg}${e.count > 1 ? `\n    (happened ${e.count} times; first shown)` : ''}`);
     // Trader.run CPU time per call (ms, to 0.1µs)
     const speed = st.cpu.n ? { avgMs: Math.round((st.cpu.total / st.cpu.n) * 10) / 10000, maxMs: Math.round(st.cpu.max * 10) / 10000 } : null;
-    results[a.name] = { pnl: round2(total), byProduct, errors, logs: st.logs.slice(-200), rejected: st.rejected, fills: st.fills, speed };
+    const feeLines = fees ? { interest: { balance: round2(x.balance), onBalance: round2(x.onBalance), onTrading: round2(x.onTrading) }, storage: round2(storage) } : {};
+    results[a.name] = { pnl: round2(total), byProduct, ...feeLines, errors, logs: st.logs.slice(-200), rejected: st.rejected, fills: st.fills, speed };
   }
   // the bots' own books, for checking a design (never shown to players)
   const bots = {};
@@ -233,15 +267,21 @@ function normalize(orders, owner, known, warn, bot = !warn) {
  * What algorithms get as `state.listings`: Prosperity's {symbol, product, denomination}, plus a product's optional
  * contract terms (underlying, kind, strike, expiryDay) when the design gives them. Built once per day.
  */
-function listingsOf(config) {
+function listingsOf(config, products) {
   const denomination = config.currency ?? 'SEASHELLS';
-  return Object.fromEntries(config.products.map((p) => {
+  return Object.fromEntries(products.map((p) => {
     const listing = { symbol: p.symbol, product: p.symbol, denomination };
     for (const k of LISTING_TERMS) if (p[k] != null) listing[k] = p[k];
     return [p.symbol, listing];
   }));
 }
-export const LISTING_TERMS = ['underlying', 'kind', 'strike', 'expiryDay'];
+export const LISTING_TERMS = ['underlying', 'kind', 'strike', 'expiryDay', 'firstDay'];
+
+/** The products trading on `day`: those without dates always; a dated one from its firstDay through its expiryDay. */
+export function listedOn(products, day) {
+  if (!Number.isFinite(day)) return products;
+  return products.filter((p) => (p.firstDay == null || day >= p.firstDay) && (p.expiryDay == null || day <= p.expiryDay));
+}
 
 /**
  * A taker bot's view of the book, { [symbol]: OrderDepth }, read-only. A symbol's depth is built the first time the
@@ -273,37 +313,52 @@ function lazyBook(resting) {
   });
 }
 
-/** Aggregate resting orders into a Prosperity OrderDepth: buy_orders {price: vol}, sell_orders {price: -vol}. */
+/**
+ * Aggregate resting orders into a Prosperity OrderDepth: buy_orders {price: vol}, sell_orders {price: -vol}. The
+ * price levels, best first, ride along as non-enumerable `bids` / `asks` (not sent to algorithms).
+ */
 function depthOf(orders) {
-  const buy = {};
-  const sell = {};
+  // a book has a handful of levels: plain arrays beat a Map here
+  const bids = [];
+  const bidVol = [];
+  const asks = [];
+  const askVol = [];
   for (const o of orders) {
     if (o.remaining <= 0) continue;
-    if (o.qty > 0) buy[o.price] = (buy[o.price] ?? 0) + o.remaining;
-    else sell[o.price] = (sell[o.price] ?? 0) - o.remaining;
+    const [px, vol] = o.qty > 0 ? [bids, bidVol] : [asks, askVol];
+    const k = px.indexOf(o.price);
+    if (k >= 0) vol[k] += o.remaining;
+    else {
+      px.push(o.price);
+      vol.push(o.remaining);
+    }
   }
-  const bids = Object.keys(buy).map(Number).sort((a, b) => b - a);
-  const asks = Object.keys(sell).map(Number).sort((a, b) => a - b);
-  const mid = bids.length && asks.length ? (bids[0] + asks[0]) / 2 : null;
-  return {
-    buy_orders: Object.fromEntries(bids.map((p) => [p, buy[p]])),
-    sell_orders: Object.fromEntries(asks.map((p) => [p, sell[p]])),
-    mid,
-  };
+  const bidOrder = bids.map((_, k) => k).sort((a, b) => bids[b] - bids[a]);
+  const askOrder = asks.map((_, k) => k).sort((a, b) => asks[a] - asks[b]);
+  const buyOrders = {};
+  const sellOrders = {};
+  const bidsSorted = bidOrder.map((k) => bids[k]);
+  const asksSorted = askOrder.map((k) => asks[k]);
+  for (const k of bidOrder) buyOrders[bids[k]] = bidVol[k];
+  for (const k of askOrder) sellOrders[asks[k]] = -askVol[k];
+  const mid = bids.length && asks.length ? (bidsSorted[0] + asksSorted[0]) / 2 : null;
+  const depth = { buy_orders: buyOrders, sell_orders: sellOrders, mid };
+  Object.defineProperty(depth, 'bids', { value: bidsSorted });
+  Object.defineProperty(depth, 'asks', { value: asksSorted });
+  return depth;
 }
 
+const LEVEL_KEYS = [1, 2, 3].map((n) => [`bid_price_${n}`, `bid_volume_${n}`, `ask_price_${n}`, `ask_volume_${n}`]);
 function priceRow(day, timestamp, symbol, depth) {
-  // (object keys that look like integers enumerate in ascending order, so sort explicitly)
-  const bids = Object.entries(depth.buy_orders).sort((a, b) => b[0] - a[0]).slice(0, 3);
-  const asks = Object.entries(depth.sell_orders).sort((a, b) => a[0] - b[0]).slice(0, 3);
+  const { bids, asks } = depth;
   const row = { day, timestamp, product: symbol };
   for (let i = 0; i < 3; i++) {
-    row[`bid_price_${i + 1}`] = bids[i]?.[0] ?? '';
-    row[`bid_volume_${i + 1}`] = bids[i]?.[1] ?? '';
+    row[LEVEL_KEYS[i][0]] = bids[i] ?? '';
+    row[LEVEL_KEYS[i][1]] = i < bids.length ? depth.buy_orders[bids[i]] : '';
   }
   for (let i = 0; i < 3; i++) {
-    row[`ask_price_${i + 1}`] = asks[i]?.[0] ?? '';
-    row[`ask_volume_${i + 1}`] = asks[i] ? -asks[i][1] : '';
+    row[LEVEL_KEYS[i][2]] = asks[i] ?? '';
+    row[LEVEL_KEYS[i][3]] = i < asks.length ? -depth.sell_orders[asks[i]] : '';
   }
   row.mid_price = depth.mid ?? '';
   row.profit_and_loss = 0;

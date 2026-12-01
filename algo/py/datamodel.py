@@ -12,7 +12,8 @@ ObservationValue = int
 
 class Listing:
     def __init__(self, symbol: Symbol, product: Product, denomination: Product, underlying: Optional[Product] = None,
-                 kind: Optional[str] = None, strike: Optional[float] = None, expiryDay: Optional[int] = None):
+                 kind: Optional[str] = None, strike: Optional[float] = None, expiryDay: Optional[int] = None,
+                 firstDay: Optional[int] = None):
         self.symbol = symbol
         self.product = product
         self.denomination = denomination
@@ -21,6 +22,7 @@ class Listing:
         self.kind = kind
         self.strike = strike
         self.expiryDay = expiryDay
+        self.firstDay = firstDay  # the first day it trades, for contracts listed partway through a round
 
 
 class ConversionObservation:

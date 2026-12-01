@@ -222,6 +222,7 @@
         r.speed ? h('span', { class: 'muted', title: 'CPU time per Trader.run call. At the same price, faster algorithms are earlier in the queue.' }, ` · Trader.run CPU ${duration(r.speed.avgMs)} avg, ${duration(r.speed.maxMs)} max`) : ''),
       table(['product', 'P&L', 'end position', 'volume'], products, '', [1, 2, 3]),
       hidden ? h('p', { class: 'muted small' }, `${hidden} contract${hidden === 1 ? '' : 's'} you didn’t trade aren’t shown.`) : '',
+      feesText(r),
       r.rejected ? h('p', { class: 'muted small' }, `${r.rejected} order batches were rejected for breaking position limits.`) : '',
       counterparties(r),
       r.errors?.length ? [h('h3', {}, 'Errors'), h('pre', { class: 'log err' }, r.errors.join('\n'))] : '',
@@ -262,6 +263,15 @@
       }
     }
     return { rows, hidden };
+  }
+
+  /** The day's interest and storage lines (a round with fees only). The P&L above already includes both. */
+  function feesText(r) {
+    if (!r.interest) return '';
+    const i = r.interest;
+    return h('p', { class: 'muted small' },
+      `Interest: ${signed(i.onBalance)} on your balance of ${Math.round(i.balance).toLocaleString()}, ${signed(i.onTrading)} on your trading cash. `,
+      `Storage paid: ${signed(-(r.storage ?? 0))} (already in the products' P&L). Both are included in the total.`);
   }
 
   /** Who you traded with in a backtest: volume by counterparty, and all fills as a CSV. */
@@ -1023,15 +1033,25 @@
     renderAdmin();
   }
 
-  /** "A ±80, B ±100, 14 contracts on A ±50 each": contracts on the same underlying with the same limit go together. */
+  /**
+   * "A ±80, B ±100, 14 options on A ±50 each": contracts of one kind (futures, options) on the same underlying with
+   * the same limit go together.
+   */
   function limitsText(products) {
     const parts = [];
-    const groups = new Map(); // `${underlying} ±${limit}` → how many
+    const groups = new Map(); // `${kind} on ${underlying} ±${limit}` → how many
+    const kindOf = (p) => (p.kind === 'future' ? ['future', 'futures'] : p.kind === 'call' || p.kind === 'put' ? ['option', 'options'] : ['contract', 'contracts']);
     for (const p of products) {
       if (p.underlying == null) parts.push(`${p.symbol} ±${p.limit}`);
-      else groups.set(`${p.underlying} ±${p.limit}`, (groups.get(`${p.underlying} ±${p.limit}`) ?? 0) + 1);
+      else {
+        const key = `${kindOf(p).join('|')}|${p.underlying} ±${p.limit}`;
+        groups.set(key, (groups.get(key) ?? 0) + 1);
+      }
     }
-    for (const [what, n] of groups) parts.push(`${n} contract${n === 1 ? '' : 's'} on ${what}${n === 1 ? '' : ' each'}`);
+    for (const [key, n] of groups) {
+      const [one, many, what] = key.split('|');
+      parts.push(`${n} ${n === 1 ? one : many} on ${what}${n === 1 ? '' : ' each'}`);
+    }
     return parts.join(', ');
   }
 

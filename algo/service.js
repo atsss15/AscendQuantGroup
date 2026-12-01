@@ -96,7 +96,9 @@ export class AlgoService {
     try {
       agent = await startAgent({ name: userId, code: clean, timeLimitMs: this.config.timeLimitMs });
       const started = Date.now();
-      const res = await simulateDay({ config: this.config, day: d.day, seed: d.seed, agents: [agent], record: false, carry: this.worldState(d.day)?.in ?? null });
+      // money held earns interest (if the design pays it): a backtest uses the player's total so far
+      const balances = { [userId]: this.balanceOf(userId) };
+      const res = await simulateDay({ config: this.config, day: d.day, seed: d.seed, agents: [agent], record: false, carry: this.worldState(d.day)?.in ?? null, balances });
       // fills: [timestamp, product, signed quantity, price, counterparty]
       return { day: d.day, seconds: (Date.now() - started) / 1000, ...res.results[userId] };
     } finally {
@@ -141,6 +143,8 @@ export class AlgoService {
     const carry = this.worldState(day - 1)?.out ?? (first ? this.state.start?.carry : null) ?? null;
     const seed = chosen ?? randomInt(1, 2 ** 31); // a new round's data days can come with their seeds (see newRound)
     const entries = practice ? [] : Object.entries(this.state.submissions).map(([userId, s]) => ({ userId, ...s }));
+    // each player's money going into the day: their leaderboard total through the days before it
+    const balances = Object.fromEntries(entries.map((e) => [e.userId, this.balanceOf(e.userId, day)]));
     this.running = { day, practice, progress: 0, startedAt: Date.now(), players: entries.length };
     for (const a of this.extra?.agents ?? []) a.close(); // a re-run in progress gives way at once (it resumes after)
     const agents = [];
@@ -156,6 +160,7 @@ export class AlgoService {
         seed,
         agents,
         carry,
+        balances,
         onProgress: (p) => (this.running.progress = p),
       });
       this.writeDayFiles(day, res, entries);
@@ -169,7 +174,8 @@ export class AlgoService {
         seed,
         ranAt: Date.now(),
         entries: Object.fromEntries(entries.map((e) => [e.userId, { submittedAt: e.submittedAt }])),
-        results: Object.fromEntries(Object.entries(res.results).map(([id, r]) => [id, { pnl: r.pnl, byProduct: r.byProduct, errors: r.errors, rejected: r.rejected }])),
+        ...(entries.length && { balances }), // re-runs without some players use the same balances
+        results: Object.fromEntries(Object.entries(res.results).map(([id, r]) => [id, { pnl: r.pnl, byProduct: r.byProduct, ...(r.interest && { interest: r.interest, storage: r.storage }), errors: r.errors, rejected: r.rejected }])),
         trades: res.tradeRows.length,
       };
       this.state.days = this.state.days.filter((d) => d.day !== day);
@@ -228,6 +234,7 @@ export class AlgoService {
           seed: d.seed,
           agents: this.extra.agents.map((a) => (replay ? replayCalls : recordCalls)(a, calls, step)),
           carry: this.worldState(d.day)?.in ?? null,
+          balances: d.balances ?? {},
           record: false,
           onProgress: (p) => {
             pause();
@@ -599,6 +606,11 @@ export class AlgoService {
   /** The days that count (not data days, not practice-week days), after those kept from earlier rounds. */
   countedDays() {
     return [...(this.state.earlierDays ?? []), ...this.state.days.filter((d) => !d.practice && d.counts !== false)];
+  }
+
+  /** A player's total P&L over the days that count, only those before `beforeDay` if given (the money they hold). */
+  balanceOf(userId, beforeDay = Infinity) {
+    return round2(this.countedDays().filter((d) => d.day < beforeDay).reduce((s, d) => s + (d.results[userId]?.pnl ?? 0), 0));
   }
 
   /** Cumulative P&L over the days that count. */
